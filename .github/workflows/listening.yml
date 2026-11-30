@@ -5,10 +5,14 @@ on:
     - cron: '7,37 * * * *'
   workflow_dispatch:
 
+concurrency:
+  group: musicbox-listening
+  cancel-in-progress: false
+
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
