@@ -24,4 +24,5 @@ jobs:
           TZ: Europe/Dublin
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           SPOTIFY_CLIENT_ID: 499c789232a643b9867579610a1b9e70
+          LASTFM_KEY: ${{ secrets.LASTFM_KEY }}
           UIDS: YNOKHAbSVxUudg94P7O7UjI5rOJ3,vsTUyNLMKpfJh1flUDzvOGynBz23
