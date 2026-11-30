@@ -47,30 +47,48 @@ async function sp(tok, url, params) {
 }
 const cp = t => ({ id: t.id || '', n: t.name || '', a: (t.artists || []).map(x => x.name), i: (t.artists || []).map(x => x.id), b: (t.album || {}).name || '', bi: (t.album || {}).id || '', c: (((t.album || {}).images || [])[1] || ((t.album || {}).images || [])[0] || {}).url || '' });
 
-/* Background genre lookups: artists first, then albums, using Spotify and MusicBrainz.
-   A queue of your most played artists and albums is kept in Firestore and rebuilt weekly. */
-const MB_HEAD = { 'User-Agent': 'Musicbox/1.0 ( https://github.com/AnnoyingKay/Musicbox )', Accept: 'application/json' };
-async function mbGet(url) {
-  for (let i = 0; i < 2; i++) {
-    const r = await fetch(url, { headers: MB_HEAD });
-    if (r.status === 503 || r.status === 429) { if (i === 0) { await sleep(5000); continue; } throw new Error('MB' + r.status); }
-    if (!r.ok) throw new Error('MB' + r.status);
-    return r.json();
-  }
-  throw new Error('MB busy');
+/* Background genre lookups. A queue of your most played artists and albums is kept in Firestore
+   (rebuilt weekly). Each name is tried on several sources in turn; a source that keeps failing is
+   skipped for the rest of the run, so one blocked site does not stall the job.
+   Artists: Spotify, Last.fm (if LASTFM_KEY is set), MusicBrainz, Apple. Albums: Last.fm, MusicBrainz, Deezer. */
+const UA = { 'User-Agent': 'Musicbox/1.0 ( https://github.com/AnnoyingKay/Musicbox )', Accept: 'application/json' };
+const LASTFM = process.env.LASTFM_KEY || '';
+async function jget(url, headers) {
+  const r = await fetch(url, { headers: headers || UA, signal: AbortSignal.timeout(12000) });
+  if (!r.ok) throw new Error('HTTP' + r.status);
+  return r.json();
 }
 const luc = t => String(t || '').replace(/[\\"+\-!(){}\[\]^~*?:\/&|]/g, ' ').replace(/\s+/g, ' ').trim();
 const topTags = a => (a.tags || []).slice().sort((x, y) => (y.count || 0) - (x.count || 0)).slice(0, 3).map(x => String(x.name).toLowerCase());
-async function mbArtist(name) {
-  const j = await mbGet('https://musicbrainz.org/ws/2/artist/?fmt=json&limit=3&query=' + encodeURIComponent('artist:"' + luc(name) + '"'));
-  const k = norm(name), a = (j.artists || []).find(x => norm(x.name) === k && (x.score || 0) >= 90);
-  return a ? topTags(a) : [];
-}
-async function mbAlbum(album, artist) {
-  const j = await mbGet('https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=3&query=' + encodeURIComponent('releasegroup:"' + luc(album) + '" AND artist:"' + luc(artist) + '"'));
-  const k = norm(album), a = (j['release-groups'] || []).find(x => norm(x.title) === k && (x.score || 0) >= 90);
-  return a ? topTags(a) : [];
-}
+const JUNK = /^(seen live|favorites?|favourites?|albums? i own|my music|under 2000 listeners|spotify|\d{4}s?)$/i;
+const lfTags = j => ((j.toptags || {}).tag || []).filter(t => !JUNK.test(t.name) && (+t.count || 0) >= 20).slice(0, 3).map(t => String(t.name).toLowerCase());
+const SRC = {
+  async lfArtist(name) { return lfTags(await jget('https://ws.audioscrobbler.com/2.0/?method=artist.gettoptags&autocorrect=0&format=json&api_key=' + LASTFM + '&artist=' + encodeURIComponent(name))); },
+  async lfAlbum(name, art) { return lfTags(await jget('https://ws.audioscrobbler.com/2.0/?method=album.gettoptags&autocorrect=0&format=json&api_key=' + LASTFM + '&artist=' + encodeURIComponent(art) + '&album=' + encodeURIComponent(name))); },
+  async mbArtist(name) {
+    const j = await jget('https://musicbrainz.org/ws/2/artist/?fmt=json&limit=3&query=' + encodeURIComponent('artist:"' + luc(name) + '"'));
+    const k = norm(name), a = (j.artists || []).find(x => norm(x.name) === k && (x.score || 0) >= 90);
+    return a ? topTags(a) : [];
+  },
+  async mbAlbum(name, art) {
+    const j = await jget('https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=3&query=' + encodeURIComponent('releasegroup:"' + luc(name) + '" AND artist:"' + luc(art) + '"'));
+    const k = norm(name), a = (j['release-groups'] || []).find(x => norm(x.title) === k && (x.score || 0) >= 90);
+    return a ? topTags(a) : [];
+  },
+  async itArtist(name) {
+    const j = await jget('https://itunes.apple.com/search?media=music&entity=musicArtist&limit=5&term=' + encodeURIComponent(name));
+    const k = norm(name), a = (j.results || []).find(x => norm(x.artistName) === k && x.primaryGenreName);
+    return a ? [String(a.primaryGenreName).toLowerCase()] : [];
+  },
+  async dzAlbum(name, art) {
+    const j = await jget('https://api.deezer.com/search/album?limit=5&q=' + encodeURIComponent('artist:"' + luc(art) + '" album:"' + luc(name) + '"'));
+    const k = norm(name), ka = norm(art), a = (j.data || []).find(x => norm(x.title) === k && norm((x.artist || {}).name) === ka);
+    if (!a) return [];
+    const d = await jget('https://api.deezer.com/album/' + a.id);
+    return ((d.genres || {}).data || []).map(x => String(x.name).toLowerCase()).slice(0, 3);
+  }
+};
+const GAP = { sp: 150, lf: 300, mb: 1100, it: 1500, dz: 400 };
 const QCAP = 3000, T = '\t';
 async function buildQueues(db, base) {
   const docs = await db.list(`${base}/musicboxDays`), ac = new Map(), bc = new Map();
@@ -92,31 +110,41 @@ async function catchUp(db, base, tok, budget) {
   const gm = ((await db.get(`${base}/musicboxMeta/genres`)) || {}).m || {}, am = ((await db.get(`${base}/musicboxMeta/albumGenres`)) || {}).m || {};
   const aTodo = artists.map(x => x.split(T)).filter(([k]) => k && (!gm[k] || gm[k][0] === 'unknown'));
   const bTodo = albums.map(x => x.split(T)).filter(([k]) => k && !am[k]);
-  const errs = {}; let aDone = 0, aFound = 0, bDone = 0, bFound = 0, bad = 0, spTried = 0, spHit = 0; const ng = {}, nb = {};
+  const errs = {}, ok = {}, fails = {}, dead = {};
+  /* ask one source; undefined = it failed or is skipped, an array (maybe empty) = it answered */
+  const ask = async (src, f) => {
+    if (dead[src]) return undefined;
+    try { const g = await f(); fails[src] = 0; ok[src] = (ok[src] || 0) + 1; await sleep(GAP[src.slice(0, 2)] || 500); return g; }
+    catch (e) { const m = src + ' ' + e.message; errs[m] = (errs[m] || 0) + 1; await sleep(1000); if ((fails[src] = (fails[src] || 0) + 1) >= 3) dead[src] = true; return undefined; }
+  };
+  let aDone = 0, aFound = 0, bDone = 0, bFound = 0, spTried = 0, spHit = 0; const ng = {}, nb = {};
+  const save = async (id, o) => { await db.set(`${base}/musicboxMeta/${id}`, { m: o }, true); };
   for (const [k, name, id] of aTodo) {
-    if (used() > budget * 0.6 || bad >= 3) break;
-    let g = [];
-    try {
-      if (id && (spTried < 12 || spHit > 0)) { try { g = (await sp(tok, 'https://api.spotify.com/v1/artists/' + id, {})).genres || []; spTried++; if (g.length) spHit++; } catch (e) {} await sleep(150); }
-      if (!g.length) { g = await mbArtist(name); await sleep(1100); }
-      ng[k] = g.length ? g.slice(0, 3) : ['none']; aDone++; if (g.length) aFound++; bad = 0;
-      if (aDone % 25 === 0) await db.set(`${base}/musicboxMeta/genres`, { m: ng }, true);
-    } catch (e) { errs[e.message] = (errs[e.message] || 0) + 1; if (/^MB4\d\d$/.test(e.message) && !/^MB429$/.test(e.message)) { ng[k] = ['none']; aDone++; } else { bad++; await sleep(2000); } }
+    if (used() > budget * 0.6) break;
+    let g = [], answered = false;
+    if (id && (spTried < 12 || spHit > 0)) { const r = await ask('spotify', async () => (await sp(tok, 'https://api.spotify.com/v1/artists/' + id, {})).genres || []); if (r) { spTried++; if (r.length) { spHit++; g = r; } } }
+    const chain = [LASTFM && ['lastfm', () => SRC.lfArtist(name)], ['musicbrainz', () => SRC.mbArtist(name)], ['apple', () => SRC.itArtist(name)]].filter(Boolean);
+    for (const [src, f] of chain) { if (g.length) break; const r = await ask(src, f); if (r === undefined) continue; answered = true; if (r.length) g = r; }
+    if (g.length) { ng[k] = g.slice(0, 3); aDone++; aFound++; }
+    else if (answered) { ng[k] = ['none']; aDone++; }
+    else if (chain.every(([src]) => dead[src])) break;
+    if (aDone && aDone % 25 === 0) await save('genres', ng);
   }
-  if (aDone) await db.set(`${base}/musicboxMeta/genres`, { m: ng }, true);
-  bad = 0;
+  if (aDone) await save('genres', ng);
   for (const [k, name, art] of bTodo) {
-    if (used() > budget || bad >= 3) break;
-    try {
-      const g = await mbAlbum(name, art); await sleep(1100);
-      nb[k] = g.length ? g.slice(0, 3) : ['none']; bDone++; if (g.length) bFound++; bad = 0;
-      if (bDone % 25 === 0) await db.set(`${base}/musicboxMeta/albumGenres`, { m: nb }, true);
-    } catch (e) { errs[e.message] = (errs[e.message] || 0) + 1; if (/^MB4\d\d$/.test(e.message) && !/^MB429$/.test(e.message)) { nb[k] = ['none']; bDone++; } else { bad++; await sleep(2000); } }
+    if (used() > budget) break;
+    let g = [], answered = false;
+    const chain = [LASTFM && ['lastfm', () => SRC.lfAlbum(name, art)], ['musicbrainz', () => SRC.mbAlbum(name, art)], ['deezer', () => SRC.dzAlbum(name, art)]].filter(Boolean);
+    for (const [src, f] of chain) { if (g.length) break; const r = await ask(src, f); if (r === undefined) continue; answered = true; if (r.length) g = r; }
+    if (g.length) { nb[k] = g.slice(0, 3); bDone++; bFound++; }
+    else if (answered) { nb[k] = ['none']; bDone++; }
+    else if (chain.every(([src]) => dead[src])) break;
+    if (bDone && bDone % 25 === 0) await save('albumGenres', nb);
   }
-  if (bDone) await db.set(`${base}/musicboxMeta/albumGenres`, { m: nb }, true);
+  if (bDone) await save('albumGenres', nb);
   const aLeft = aTodo.length - aDone, bLeft = bTodo.length - bDone;
   await db.set(`${base}/musicboxMeta/genreJob`, { at: Date.now(), artists: aDone, artistsFound: aFound, artistsLeft: aLeft, albums: bDone, albumsFound: bFound, albumsLeft: bLeft });
-  if (Object.keys(errs).length) console.log(base, 'genre errors:', JSON.stringify(errs), 'time used', Math.round(used() / 1000) + 's');
+  console.log(base, 'genre sources answered:', JSON.stringify(ok), 'failed:', JSON.stringify(errs), 'skipped for this run:', Object.keys(dead).join(',') || 'none', 'time used', Math.round(used() / 1000) + 's');
   console.log(base, 'genres: artists', aDone, 'looked up,', aLeft, 'left; albums', bDone, 'looked up,', bLeft, 'left');
 }
 
