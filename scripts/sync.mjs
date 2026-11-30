@@ -51,22 +51,23 @@ const cp = t => ({ id: t.id || '', n: t.name || '', a: (t.artists || []).map(x =
    A queue of your most played artists and albums is kept in Firestore and rebuilt weekly. */
 const MB_HEAD = { 'User-Agent': 'Musicbox/1.0 ( https://github.com/AnnoyingKay/Musicbox )', Accept: 'application/json' };
 async function mbGet(url) {
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     const r = await fetch(url, { headers: MB_HEAD });
-    if (r.status === 503 || r.status === 429) { await sleep(3000 * (i + 1)); continue; }
+    if (r.status === 503 || r.status === 429) { if (i === 0) { await sleep(5000); continue; } throw new Error('MB' + r.status); }
     if (!r.ok) throw new Error('MB' + r.status);
     return r.json();
   }
   throw new Error('MB busy');
 }
+const luc = t => String(t || '').replace(/[\\"+\-!(){}\[\]^~*?:\/&|]/g, ' ').replace(/\s+/g, ' ').trim();
 const topTags = a => (a.tags || []).slice().sort((x, y) => (y.count || 0) - (x.count || 0)).slice(0, 3).map(x => String(x.name).toLowerCase());
 async function mbArtist(name) {
-  const j = await mbGet('https://musicbrainz.org/ws/2/artist/?fmt=json&limit=3&query=' + encodeURIComponent('artist:"' + name.replace(/"/g, '') + '"'));
+  const j = await mbGet('https://musicbrainz.org/ws/2/artist/?fmt=json&limit=3&query=' + encodeURIComponent('artist:"' + luc(name) + '"'));
   const k = norm(name), a = (j.artists || []).find(x => norm(x.name) === k && (x.score || 0) >= 90);
   return a ? topTags(a) : [];
 }
 async function mbAlbum(album, artist) {
-  const j = await mbGet('https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=3&query=' + encodeURIComponent('releasegroup:"' + album.replace(/"/g, '') + '" AND artist:"' + artist.replace(/"/g, '') + '"'));
+  const j = await mbGet('https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=3&query=' + encodeURIComponent('releasegroup:"' + luc(album) + '" AND artist:"' + luc(artist) + '"'));
   const k = norm(album), a = (j['release-groups'] || []).find(x => norm(x.title) === k && (x.score || 0) >= 90);
   return a ? topTags(a) : [];
 }
@@ -91,7 +92,7 @@ async function catchUp(db, base, tok, budget) {
   const gm = ((await db.get(`${base}/musicboxMeta/genres`)) || {}).m || {}, am = ((await db.get(`${base}/musicboxMeta/albumGenres`)) || {}).m || {};
   const aTodo = artists.map(x => x.split(T)).filter(([k]) => k && (!gm[k] || gm[k][0] === 'unknown'));
   const bTodo = albums.map(x => x.split(T)).filter(([k]) => k && !am[k]);
-  let aDone = 0, aFound = 0, bDone = 0, bFound = 0, bad = 0, spTried = 0, spHit = 0; const ng = {}, nb = {};
+  const errs = {}; let aDone = 0, aFound = 0, bDone = 0, bFound = 0, bad = 0, spTried = 0, spHit = 0; const ng = {}, nb = {};
   for (const [k, name, id] of aTodo) {
     if (used() > budget * 0.6 || bad >= 3) break;
     let g = [];
@@ -100,7 +101,7 @@ async function catchUp(db, base, tok, budget) {
       if (!g.length) { g = await mbArtist(name); await sleep(1100); }
       ng[k] = g.length ? g.slice(0, 3) : ['none']; aDone++; if (g.length) aFound++; bad = 0;
       if (aDone % 25 === 0) await db.set(`${base}/musicboxMeta/genres`, { m: ng }, true);
-    } catch (e) { bad++; await sleep(2000); }
+    } catch (e) { errs[e.message] = (errs[e.message] || 0) + 1; if (/^MB4\d\d$/.test(e.message) && !/^MB429$/.test(e.message)) { ng[k] = ['none']; aDone++; } else { bad++; await sleep(2000); } }
   }
   if (aDone) await db.set(`${base}/musicboxMeta/genres`, { m: ng }, true);
   bad = 0;
@@ -110,11 +111,12 @@ async function catchUp(db, base, tok, budget) {
       const g = await mbAlbum(name, art); await sleep(1100);
       nb[k] = g.length ? g.slice(0, 3) : ['none']; bDone++; if (g.length) bFound++; bad = 0;
       if (bDone % 25 === 0) await db.set(`${base}/musicboxMeta/albumGenres`, { m: nb }, true);
-    } catch (e) { bad++; await sleep(2000); }
+    } catch (e) { errs[e.message] = (errs[e.message] || 0) + 1; if (/^MB4\d\d$/.test(e.message) && !/^MB429$/.test(e.message)) { nb[k] = ['none']; bDone++; } else { bad++; await sleep(2000); } }
   }
   if (bDone) await db.set(`${base}/musicboxMeta/albumGenres`, { m: nb }, true);
   const aLeft = aTodo.length - aDone, bLeft = bTodo.length - bDone;
   await db.set(`${base}/musicboxMeta/genreJob`, { at: Date.now(), artists: aDone, artistsFound: aFound, artistsLeft: aLeft, albums: bDone, albumsFound: bFound, albumsLeft: bLeft });
+  if (Object.keys(errs).length) console.log(base, 'genre errors:', JSON.stringify(errs), 'time used', Math.round(used() / 1000) + 's');
   console.log(base, 'genres: artists', aDone, 'looked up,', aLeft, 'left; albums', bDone, 'looked up,', bLeft, 'left');
 }
 
