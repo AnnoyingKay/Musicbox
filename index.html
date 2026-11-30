@@ -1275,7 +1275,7 @@ async function mbGenres(name) {
 function lsGenStats() {
   const cnt = new Map(); for (const ps of S.lsDays.values()) for (const p of ps) (p.a || []).forEach(n => { const k = lsKey(n); cnt.set(k, (cnt.get(k) || 0) + 1); });
   const all = [...cnt.keys()]; const done = all.filter(k => S.lsGen[k]), withG = done.filter(k => S.lsGen[k][0] !== 'unknown' && S.lsGen[k][0] !== 'none');
-  return { total: all.length, done: done.length, withG: withG.length, left: Math.min(all.length, GEN_CAP) - all.slice().sort((a, b) => cnt.get(b) - cnt.get(a)).slice(0, GEN_CAP).filter(k => S.lsGen[k] && S.lsGen[k][0] !== 'unknown').length };
+  return { total: all.length, done: done.length, withG: withG.length, none: done.filter(k => S.lsGen[k][0] === 'none').length, beyond: Math.max(0, all.length - GEN_CAP), left: Math.min(all.length, GEN_CAP) - all.slice().sort((a, b) => cnt.get(b) - cnt.get(a)).slice(0, GEN_CAP).filter(k => S.lsGen[k] && S.lsGen[k][0] !== 'unknown').length };
 }
 async function mbAlbumGenres(album, artist) {
   const r = await fetch('https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=3&query=' + encodeURIComponent('releasegroup:"' + album.replace(/"/g, '') + '" AND artist:"' + artist.replace(/"/g, '') + '"'));
@@ -1416,7 +1416,7 @@ function lsTopTab() {
 const lsYears = () => { const out = [], now = wrapYear(dayKey(new Date())), y0 = (S.lsMeta && S.lsMeta.first) ? wrapYear(S.lsMeta.first) : now; for (let y = now; y >= Math.max(y0, 2008); y--) out.push(y); return out; };
 function lsSetup() {
   const gs = lsGenStats(), al = lsAlbList(); lsAlbumGenres(''); const alOwn = al.order.filter(k => libGen.has(k)).length, alMb = al.order.filter(k => S.lsAlbGen[k] && S.lsAlbGen[k][0] !== 'none').length, alLeft = al.order.filter(k => !libGen.has(k) && !S.lsAlbGen[k]).length, au = S.lsAuth || {}, ran = au.ranAt ? new Date(au.ranAt).toLocaleString('en-IE', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
-  const genBox = `<div class="box"><b>Genres</b><div class="note">${fmtN(gs.withG)} of your ${fmtN(gs.total)} artists have a genre, ${fmtN(gs.done - gs.withG)} have none found. Spotify only gives genres for artists it has them for, so Musicbox falls back to MusicBrainz tags. That is about one artist a second, so keep this page open. It works through your most played artists first, up to ${fmtN(GEN_CAP)}.</div><div class="row wrap" style="margin-top:8px"><button class="btn small" data-act="ls-gen" data-n="300" ${gs.left ? '' : 'disabled'}>Look up 300 artists</button><button class="btn ghost small hide" id="gen-stop" data-act="gen-stop">Stop</button></div><div class="note" id="gen-prog">${esc(S.lsGenMsg || '')}</div>
+  const genBox = `<div class="box"><b>Genres</b><div class="note">Your ${fmtN(gs.total)} artists:<br>Found: <b>${fmtN(gs.withG)}</b><br>Not found: <b>${fmtN(gs.none)}</b><br>Pending: <b>${fmtN(gs.left)}</b>${gs.beyond ? ` (plus ${fmtN(gs.beyond)} less played ones beyond the ${fmtN(GEN_CAP)} limit)` : ''}<br>Pending includes artists Spotify had no genre for, which the next run tries on MusicBrainz. Spotify only gives genres for artists it has them for, so Musicbox falls back to MusicBrainz tags. That is about one artist a second, so keep this page open. It works through your most played artists first, up to ${fmtN(GEN_CAP)}.</div><div class="row wrap" style="margin-top:8px"><button class="btn small" data-act="ls-gen" data-n="300" ${gs.left ? '' : 'disabled'}>Look up 300 artists</button><button class="btn ghost small hide" id="gen-stop" data-act="gen-stop">Stop</button></div><div class="note" id="gen-prog">${esc(S.lsGenMsg || '')}</div>
     <div class="note" style="margin-top:10px">Albums: a play uses the album's own genres when it has them, otherwise the artist's. ${fmtN(alOwn)} of your played albums are in your vinyl collection and use its genres, and ${fmtN(alMb)} have MusicBrainz album tags.</div><div class="row wrap" style="margin-top:8px"><button class="btn small" data-act="ls-albgen" data-n="300" ${alLeft ? '' : 'disabled'}>Look up 300 albums</button></div></div>`;
   const dupBox = `<div class="box"><b>Double counted plays</b><div class="note">If a play was counted both by the Spotify import and by Sync, this removes the extra one and keeps the imported one. Run it once after importing.</div><div class="row wrap" style="margin-top:8px"><button class="btn small" data-act="ls-dedupe">Remove double counted plays</button></div><div class="note" id="dup-prog">${esc(S.lsDupMsg || '')}</div></div>`;
   return genBox + dupBox + `<div class="box"><b>Import your Spotify history</b><div class="note">Spotify’s “Extended streaming history” export has every play with dates, which gives exact counts for any week, month or year, back to when your account began. Request it on spotify.com under Account, Privacy settings. When the email arrives, pick the Streaming_History_Audio files here. Importing twice is safe.</div><input type="file" id="lsfile" accept=".json,application/json" multiple><div id="lsimp" class="note">${esc(S.lsImp || '')}</div></div>
@@ -1904,7 +1904,7 @@ function renderTrophies() {
 }
 
 /* ---------- settings ---------- */
-const APP_VERSION = 40;
+const APP_VERSION = 41;
 function syncLineText() {
   if (!navigator.onLine || S.offline) return 'Offline. Changes will upload when you are back online';
   if (!S.lastSync) return 'Checking';
